@@ -33,22 +33,32 @@ export async function runChecks(env: Env, now = Math.floor(Date.now() / 1000)): 
     }),
   );
   const stmt = env.DB.prepare("INSERT INTO checks (service, at, ok, ms, code) VALUES (?, ?, ?, ?, ?)");
-  const writes = results.map((r) => stmt.bind(r.service, r.at, r.ok, r.ms, r.code));
+  const day = env.DB.prepare(
+    "INSERT INTO days (service, day, n, up) VALUES (?, ?, 1, ?) ON CONFLICT (service, day) DO UPDATE SET n = n + 1, up = up + excluded.up",
+  );
+  const writes = results.flatMap((r) => [stmt.bind(r.service, r.at, r.ok, r.ms, r.code), day.bind(r.service, dayOf(r.at), r.ok)]);
   // Keep 91 days; trim once an hour.
-  if (new Date(now * 1000).getUTCMinutes() < 5) writes.push(env.DB.prepare("DELETE FROM checks WHERE at < ?").bind(now - (DAYS + 1) * 86400));
+  if (new Date(now * 1000).getUTCMinutes() < 5) {
+    writes.push(env.DB.prepare("DELETE FROM checks WHERE at < ?").bind(now - (DAYS + 1) * 86400));
+    writes.push(env.DB.prepare("DELETE FROM days WHERE day < ?").bind(dayOf(now) - DAYS - 1));
+  }
   await env.DB.batch(writes);
   return results;
 }
 
 export async function load(env: Env, now = Math.floor(Date.now() / 1000)): Promise<PageData> {
+  // Every query reads only what it shows: two checks per address through the
+  // (service, at) index, the daily totals, and the failed checks through their own index.
   const since = (dayOf(now) - DAYS + 1) * 86400 - 3 * 3600;
-  const [latest, days, failed] = await env.DB.batch([
-    env.DB.prepare(
-      "SELECT service, at, ok, ms, code FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY service ORDER BY at DESC) AS rn FROM checks WHERE at >= ?) WHERE rn <= 2 ORDER BY service, at DESC",
-    ).bind(now - 3 * 86400),
-    env.DB.prepare("SELECT service, (at + 10800) / 86400 AS day, COUNT(*) AS n, SUM(ok) AS up FROM checks WHERE at >= ? GROUP BY service, day").bind(since),
-    env.DB.prepare("SELECT service, at FROM checks WHERE ok = 0 AND at >= ?").bind(since),
+  const latestQ = env.DB.prepare("SELECT service, at, ok, ms, code FROM checks WHERE service = ? ORDER BY at DESC LIMIT 2");
+  const results = await env.DB.batch([
+    ...SERVICES.map((svc) => latestQ.bind(svc.id)),
+    env.DB.prepare("SELECT service, day, n, up FROM days WHERE day >= ?").bind(dayOf(now) - DAYS + 1),
+    env.DB.prepare("SELECT service, at FROM checks INDEXED BY checks_failed WHERE ok = 0 AND at >= ?").bind(since),
   ]);
+  const failed = results[SERVICES.length + 1];
+  const days = results[SERVICES.length];
+  const latest = { results: results.slice(0, SERVICES.length).flatMap((r) => r.results.filter((c) => (c as unknown as Check).at >= now - 3 * 86400)) };
   const latestRows = latest.results as unknown as Check[];
   const dayRows = days.results as unknown as DayRow[];
   const lastAt: Record<string, number> = {};
@@ -76,33 +86,52 @@ export async function load(env: Env, now = Math.floor(Date.now() / 1000)): Promi
   };
 }
 
+/** The page, its JSON and the static files, without the cache. */
+async function serve(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  if (url.pathname === "/api/status.json") {
+    const data = await load(env);
+    const body = {
+      overall: data.overall,
+      checkedAt: data.lastAt ? new Date(data.lastAt * 1000).toISOString() : null,
+      services: data.services.map((s) => ({
+        id: s.svc.id,
+        name: { ar: s.svc.ar, en: s.svc.en },
+        host: s.svc.host,
+        state: s.state,
+        ms: s.ms,
+        uptime90: s.uptime,
+        days: s.bars.map((b) => ({ day: new Date((b.day * 86400 - 10800 + 3600) * 1000).toISOString().slice(0, 10), checks: b.n, passed: b.up })),
+      })),
+      incidents: data.incidents.map((i) => ({ service: i.service, from: new Date(i.from * 1000).toISOString(), to: new Date(i.to * 1000).toISOString(), ongoing: i.ongoing })),
+    };
+    return Response.json(body, { headers: { ...SECURITY, "cache-control": "public, max-age=30", "access-control-allow-origin": "*" } });
+  }
+  const lang: Lang | null = url.pathname === "/" ? "ar" : url.pathname === "/en/" ? "en" : null;
+  if (url.pathname === "/en") return Response.redirect(new URL("/en/", url).toString(), 301);
+  if (!lang) return env.ASSETS.fetch(request);
+  const html = render(await load(env), lang);
+  return new Response(html, { headers: { ...SECURITY, "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=30" } });
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method not allowed", { status: 405 });
-    if (url.pathname === "/api/status.json") {
-      const data = await load(env);
-      const body = {
-        overall: data.overall,
-        checkedAt: data.lastAt ? new Date(data.lastAt * 1000).toISOString() : null,
-        services: data.services.map((s) => ({
-          id: s.svc.id,
-          name: { ar: s.svc.ar, en: s.svc.en },
-          host: s.svc.host,
-          state: s.state,
-          ms: s.ms,
-          uptime90: s.uptime,
-          days: s.bars.map((b) => ({ day: new Date((b.day * 86400 - 10800 + 3600) * 1000).toISOString().slice(0, 10), checks: b.n, passed: b.up })),
-        })),
-        incidents: data.incidents.map((i) => ({ service: i.service, from: new Date(i.from * 1000).toISOString(), to: new Date(i.to * 1000).toISOString(), ongoing: i.ongoing })),
-      };
-      return Response.json(body, { headers: { ...SECURITY, "cache-control": "public, max-age=30", "access-control-allow-origin": "*" } });
+    if (url.pathname !== "/" && url.pathname !== "/en/" && url.pathname !== "/api/status.json") return serve(request, env);
+    // The page and its JSON change every five minutes at most: one answer per
+    // minute and data center is enough, whatever the query string says.
+    const cache = (globalThis as unknown as { caches?: { default: Cache } }).caches?.default;
+    const key = new Request(url.origin + url.pathname, { method: "GET" });
+    const hit = cache ? await cache.match(key) : undefined;
+    if (hit) return hit;
+    const res = await serve(request, env);
+    if (cache && res.status === 200) {
+      const copy = new Response(res.clone().body, res);
+      copy.headers.set("cache-control", "public, max-age=30, s-maxage=60");
+      ctx.waitUntil(cache.put(key, copy));
     }
-    const lang: Lang | null = url.pathname === "/" ? "ar" : url.pathname === "/en/" ? "en" : null;
-    if (url.pathname === "/en") return Response.redirect(new URL("/en/", url).toString(), 301);
-    if (!lang) return env.ASSETS.fetch(request);
-    const html = render(await load(env), lang);
-    return new Response(html, { headers: { ...SECURITY, "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=30" } });
+    return res;
   },
 
   async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
